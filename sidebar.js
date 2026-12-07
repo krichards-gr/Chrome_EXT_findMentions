@@ -855,6 +855,9 @@ class CSVReviewer {
               this.autoDetectDate(tab.id);
             }
             this.showReviewSection();
+            if (this.cols.content && !(this.csvData[this.currentIndex][this.cols.content] || '').trim()) {
+              this._autoExtractArticle(tab.id);
+            }
 
             // Start preloading next pages
             this.preloadNextPages();
@@ -884,6 +887,9 @@ class CSVReviewer {
                 this.autoDetectDate(tab.id);
               }
               this.showReviewSection();
+              if (this.cols.content && !(this.csvData[this.currentIndex][this.cols.content] || '').trim()) {
+                this._autoExtractArticle(tab.id);
+              }
               this.preloadNextPages();
             } catch (error) {
               console.error('Error in searchAndHighlight:', error);
@@ -1381,8 +1387,26 @@ class CSVReviewer {
       <strong>Status:</strong> <span style="font-weight: bold; color: ${this.getStatusColor(status)}">${statusBadge}</span><br>
       <strong>Sentiment:</strong> <span style="font-weight: bold; color: ${this.getSentimentColor(sentiment)}">${sentimentBadge}</span><br>
       <strong>Category:</strong> <span style="font-weight: bold; color: #6c757d">${topicBadge}</span><br>
-      <strong>Date:</strong> <span style="font-weight: bold; color: #6c757d">${dateBadge}</span>
+      <strong>Date:</strong> <span style="font-weight: bold; color: #6c757d">${dateBadge}</span>${this.getRuleHintHtml(entry)}
     `;
+  }
+
+  // Rule-based hints from the pipeline (review_tier / suggested_decision / review_reason / keep_reason).
+  // Advice only: the reviewer's KEEP/DELETE is always the decision.
+  getRuleHintHtml(entry) {
+    const tier = (entry.review_tier || '').trim();
+    const suggestion = (entry.suggested_decision || '').trim();
+    if (!tier && !suggestion) return '';
+    const tierText = {
+      sub_topic: 'kept - fill in the sub-topic',
+      skim_delete: 'likely DELETE - company barely present',
+      confirm_keep: 'likely KEEP - confirm the labels',
+      judgment: 'needs judgment'
+    }[tier] || tier;
+    const color = suggestion === 'KEEP' ? '#28a745' : suggestion === 'DELETE' ? '#dc3545' : '#6c757d';
+    const why = [entry.keep_reason, entry.review_reason].filter(v => v && String(v).trim()).join(' / ');
+    return `<br><strong>Rules suggest:</strong> <span style="font-weight: bold; color: ${color}">${suggestion || 'no suggestion'}</span>`
+      + ` <span style="color:#6c757d">(${tierText}${why ? ` · ${why}` : ''}${entry.scrape_status ? ` · scrape: ${entry.scrape_status}` : ''})</span>`;
   }
 
   updateLoadingIndicator(state, text = '') {
@@ -2091,9 +2115,28 @@ Are you sure you want to continue?`);
     // Check if table already exists with the correct schema
     try {
       const existing = await this.bqRequest(`projects/${projectId}/datasets/${datasetId}/tables/validated_results`);
-      const cols = (existing.schema?.fields || []).map(f => f.name).join(', ');
-      this.log(`validated_results exists with columns: ${cols}`);
-      return; // exists — leave it alone
+      const have = new Set((existing.schema?.fields || []).map(f => f.name));
+      this.log(`validated_results exists with columns: ${[...have].join(', ')}`);
+      // Every column loaded from processed_serp_results is written back on save, so validated_results must
+      // contain all of them (the pipeline adds label columns over time). Add any that are missing.
+      const source = await this.bqRequest(`projects/${projectId}/datasets/${datasetId}/tables/processed_serp_results`);
+      const sourceFields = source.schema?.fields || [];
+      this.bqHasTier = sourceFields.some(f => f.name === 'review_tier');
+      const wanted = [
+        ...sourceFields.map(f => ({ name: f.name, type: f.type })),
+        { name: 'decision', type: 'STRING' },
+        { name: 'validated_at', type: 'TIMESTAMP' },
+        { name: 'validated_by', type: 'STRING' }
+      ];
+      const missing = wanted.filter(f => !have.has(f.name));
+      if (missing.length > 0) {
+        this.log(`validated_results is missing ${missing.length} column(s): ${missing.map(f => f.name).join(', ')} — adding`);
+        await this.bqRequest(`projects/${projectId}/datasets/${datasetId}/tables/validated_results`, 'PATCH', {
+          schema: { fields: [...(existing.schema?.fields || []), ...missing.map(f => ({ ...f, mode: 'NULLABLE' }))] }
+        });
+        this.log('validated_results schema updated');
+      }
+      return;
     } catch (err) {
       if (!err.message.includes('404')) throw err;
     }
@@ -2103,8 +2146,10 @@ Are you sure you want to continue?`);
     const fields = [
       ...(sourceTable.schema?.fields || []),
       { name: 'decision', type: 'STRING' },
-      { name: 'validated_at', type: 'TIMESTAMP' }
+      { name: 'validated_at', type: 'TIMESTAMP' },
+      { name: 'validated_by', type: 'STRING' }
     ];
+    this.bqHasTier = (sourceTable.schema?.fields || []).some(f => f.name === 'review_tier');
     this.log(`Creating validated_results with ${fields.length} fields: ${fields.map(f => f.name).join(', ')}`);
     await this.bqRequest(`projects/${projectId}/datasets/${datasetId}/tables`, 'POST', {
       tableReference: { projectId, datasetId, tableId: 'validated_results' },
@@ -2139,8 +2184,11 @@ Are you sure you want to continue?`);
             AND (p.date IS NULL OR p.date >= '2026-04-01')
         )
         WHERE rn = 1
-        ORDER BY (company IS NULL OR TRIM(company) = '') ASC, company, outlet
-        LIMIT 500
+        ORDER BY (company IS NULL OR TRIM(company) = '') ASC${this.bqHasTier ? `,
+          CASE review_tier WHEN 'sub_topic' THEN 0 WHEN 'skim_delete' THEN 1 WHEN 'confirm_keep' THEN 2
+                           WHEN 'judgment' THEN 3 ELSE 4 END,
+          topic` : ''}, company, outlet
+        LIMIT 50
       `;
       const countSql = `
         SELECT COUNT(*) AS cnt
@@ -2194,7 +2242,7 @@ Are you sure you want to continue?`);
       // Ensure all rows have the KEEP/DELETE field
       this.csvData.forEach(row => { row['KEEP/DELETE'] = row['KEEP/DELETE'] || ''; });
       await this.saveState();
-      const isBatch = rawRows.length === 500;
+      const isBatch = rawRows.length === 50;
       const totalNote = isBatch ? ` of ${totalRemaining.toLocaleString()} total` : '';
       const batchNote = isBatch ? ' — reload when done for more' : '';
       this.showStatus('bqStatus', `✅ Loaded ${this.csvData.length.toLocaleString()}${totalNote} unreviewed records${batchNote}`, 'success');
@@ -2211,7 +2259,7 @@ Are you sure you want to continue?`);
     try {
       const { projectId, datasetId } = this.bqConfig;
       const { [this.cols.keepDelete]: _kd, ...sourceFields } = entry;
-      const row = { ...sourceFields, decision, validated_at: new Date().toISOString() };
+      const row = { ...sourceFields, decision, validated_at: new Date().toISOString(), validated_by: 'human' };
 
       const cols = Object.keys(row);
       // BQ param names must be [a-zA-Z][a-zA-Z0-9_]* — prefix with p_ to be safe
