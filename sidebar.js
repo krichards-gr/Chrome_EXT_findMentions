@@ -57,6 +57,7 @@ class CSVReviewer {
     document.getElementById('loadVariations').addEventListener('click', () => this.loadVariations());
     document.getElementById('startProcessing').addEventListener('click', () => this.startProcessing());
     document.getElementById('keepBtn').addEventListener('click', () => this.tagEntry('KEEP'));
+    document.getElementById('bulkAcceptBtn').addEventListener('click', () => this.bulkAcceptSuggested());
     document.getElementById('deleteBtn').addEventListener('click', () => this.tagEntry('DELETE'));
     document.getElementById('prevMatch').addEventListener('click', () => this.navigateMatch('prev'));
     document.getElementById('nextMatch').addEventListener('click', () => this.navigateMatch('next'));
@@ -1210,6 +1211,79 @@ class CSVReviewer {
     `;
 
     this.updatePreviousEntryButton();
+    this.updateBulkAcceptButton();
+  }
+
+  // ── Bulk-accept: confirm-keep records the rules suggest KEEP for ────────────────────────────
+  // Only rows the pipeline tiered `confirm_keep` with suggested_decision KEEP, a company, and no decision
+  // yet. Every BULK_AUDIT_EVERY-th eligible row is left for normal review, so the suggestion's accuracy
+  // keeps being measured. The topic/sub-topic written are the rules' labels as loaded.
+  getBulkAcceptable() {
+    const reviewing = document.getElementById('reviewSection').style.display !== 'none';
+    const eligible = [];
+    this.csvData.forEach((row, i) => {
+      if (reviewing && i === this.currentIndex) return;
+      if (this.hasKeepDeleteLabel(row)) return;
+      if ((row.review_tier || '').trim() !== 'confirm_keep') return;
+      if ((row.suggested_decision || '').trim() !== 'KEEP') return;
+      if (!(row[this.cols.company] || '').trim()) return;
+      eligible.push(i);
+    });
+    const BULK_AUDIT_EVERY = 10;
+    const accept = eligible.filter((_, n) => (n + 1) % BULK_AUDIT_EVERY !== 0);
+    return { accept, audit: eligible.length - accept.length };
+  }
+
+  updateBulkAcceptButton() {
+    const btn = document.getElementById('bulkAcceptBtn');
+    if (!btn) return;
+    const { accept } = this.getBulkAcceptable();
+    btn.style.display = accept.length > 0 ? 'block' : 'none';
+    btn.textContent = `✓ Bulk-accept ${accept.length} suggested KEEPs`;
+    btn.disabled = !!this.isProcessing;
+  }
+
+  async bulkAcceptSuggested() {
+    if (this.isProcessing) return;
+    const { accept, audit } = this.getBulkAcceptable();
+    if (accept.length === 0) return;
+    const ok = confirm(
+      `Mark ${accept.length} records as KEEP without opening them?
+
+` +
+      `These are records the rules tiered "confirm keep": a topic was found and the company is named at least twice. ` +
+      `Their topic and sub-topic are the rules' labels as loaded.
+
+` +
+      `${audit} more of the same kind are left for normal review as an accuracy check.`);
+    if (!ok) return;
+
+    this.isProcessing = true;
+    this.updateBulkAcceptButton();
+    let done = 0;
+    try {
+      for (const i of accept) {
+        const entry = this.csvData[i];
+        entry[this.cols.keepDelete] = 'KEEP';
+        if (this.bqMode) {
+          const saved = await this.writeValidationToBigQuery(entry, 'KEEP', 'human-bulk');
+          if (!saved) {
+            entry[this.cols.keepDelete] = '';   // not saved: leave it unreviewed
+            this.showStatus('processingStatus', `⚠️ Bulk-accept stopped after ${done} of ${accept.length}: a BigQuery write failed`, 'warning');
+            break;
+          }
+        }
+        done++;
+        if (done % 5 === 0) this.showStatus('processingStatus', `⏳ Bulk-accepting… ${done} of ${accept.length}`, 'info');
+      }
+      if (done === accept.length) {
+        this.showStatus('processingStatus', `✅ Bulk-accepted ${done} records as KEEP (${audit} left for review)`, 'success');
+      }
+    } finally {
+      this.isProcessing = false;
+      await this.saveState();
+      this.updateProgressInfo();
+    }
   }
 
   updatePreviousEntryButton() {
@@ -2255,11 +2329,11 @@ Are you sure you want to continue?`);
     }
   }
 
-  async writeValidationToBigQuery(entry, decision) {
+  async writeValidationToBigQuery(entry, decision, validatedBy = 'human') {
     try {
       const { projectId, datasetId } = this.bqConfig;
       const { [this.cols.keepDelete]: _kd, ...sourceFields } = entry;
-      const row = { ...sourceFields, decision, validated_at: new Date().toISOString(), validated_by: 'human' };
+      const row = { ...sourceFields, decision, validated_at: new Date().toISOString(), validated_by: validatedBy };
 
       const cols = Object.keys(row);
       // BQ param names must be [a-zA-Z][a-zA-Z0-9_]* — prefix with p_ to be safe
@@ -2277,10 +2351,12 @@ Are you sure you want to continue?`);
       this.log(`BQ DML insert: ${entry[this.cols.company]} / ${entry.link}`);
       await this.bqRunQuery(sql, queryParameters);
       this.log('BQ DML insert succeeded');
+      return true;
     } catch (err) {
       this.log(`BQ write error: ${err.message}`);
       const el = document.getElementById('processingStatus');
       if (el) { el.textContent = `⚠️ BQ write failed: ${err.message}`; el.className = 'status-warning'; }
+      return false;
     }
   }
 
